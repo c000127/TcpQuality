@@ -4453,6 +4453,7 @@ SPEEDTEST_TOS_REGION="${TOS_REGION:-cn-beijing}"
 SPEEDTEST_TOS_NETWORK="${TOS_NETWORK:-public}"
 SPEEDTEST_TOS_SIZE="${TOS_PROBE_SIZE:-500MB}"
 SPEEDTEST_TOS_TIMEOUT="${TOS_TIMEOUT:-10}"
+SPEEDTEST_TOS_MAX_CANDIDATES="${TOS_MAX_CANDIDATES:-4}"
 SPEEDTEST_APPLECDN_ENABLED="${SPEEDTEST_APPLECDN_ENABLED:-1}"
 SPEEDTEST_APPLECDN_DOWNLOAD_URL="${SPEEDTEST_APPLECDN_DOWNLOAD_URL:-https://mensura.cdn-apple.com/api/v1/gm/large}"
 SPEEDTEST_APPLECDN_UPLOAD_URL="${SPEEDTEST_APPLECDN_UPLOAD_URL:-https://mensura.cdn-apple.com/api/v1/gm/slurp}"
@@ -4625,17 +4626,39 @@ speedtest_region_title() {
   esac
 }
 
-speedtest_pick_candidate() {
+speedtest_list_candidates() {
   local carrier="$1" region="$2"
   speedtest_candidates "$carrier" | awk -F'|' -v region="$region" '
-    $1 != "" && $3 == region { print; exit }
+    $1 != "" && $3 == region { print }
   '
+}
+
+speedtest_pick_candidate() {
+  speedtest_list_candidates "$1" "$2" | awk 'NR == 1 { print; exit }'
+}
+
+speedtest_append_tos_candidate() {
+  local current="$1" ip="$2" city="$3" region="$4" entry
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || {
+    printf '%s' "$current"
+    return 0
+  }
+  entry="${ip}|${city}|${region}"
+  case $'\n'"$current"$'\n' in
+    *$'\n'"${ip}|"*"|${region}"$'\n'*)
+      printf '%s' "$current"
+      ;;
+    *)
+      printf '%s%s%s' "$current" "${current:+$'\n'}" "$entry"
+      ;;
+  esac
 }
 
 load_remote_speedtest_nodes() {
   local tmp url sep line type family prov isp host ip port target backup_host backup_ip backup_port backup_target region
   local loaded_ct=0 loaded_cu=0 loaded_cm=0
   local ct_candidates="" cu_candidates="" cm_candidates=""
+  local ct_primary_ip="" ct_primary_city="" cu_primary_ip="" cu_primary_city="" cm_primary_ip="" cm_primary_city=""
   [ "$SPEEDTEST_TOS_REMOTE_LOADED" -eq 1 ] && return 0
   command -v curl &>/dev/null || return 1
 
@@ -4649,11 +4672,12 @@ load_remote_speedtest_nodes() {
   fi
 
   while IFS= read -r line; do
+    line=${line%$'\r'}
     line=${line//$'\t'/'|'}
     IFS='|' read -r type family prov isp host ip port target backup_host backup_ip backup_port backup_target <<< "$line"
     [ "$type" = "type" ] && continue
     [ "$family" = "4" ] || continue
-    [ -n "$ip" ] || continue
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
     case "$type" in
       tos|tosutil|speedtest) ;;
       *) continue ;;
@@ -4666,21 +4690,30 @@ load_remote_speedtest_nodes() {
     esac
     case "$isp" in
       电信|CT|ChinaTelecom|chinatelecom)
-        SPEEDTEST_TOS_CT_IP="$ip"
-        SPEEDTEST_TOS_CT_CITY="${prov:-北京}"
-        ct_candidates+="${ct_candidates:+$'\n'}$ip|${prov:-北京}|$region"
+        if [ "$loaded_ct" -eq 0 ]; then
+          ct_primary_ip="$ip"
+          ct_primary_city="${prov:-北京}"
+        fi
+        ct_candidates=$(speedtest_append_tos_candidate "$ct_candidates" "$ip" "${prov:-北京}" "$region")
+        [ -n "${backup_ip:-}" ] && ct_candidates=$(speedtest_append_tos_candidate "$ct_candidates" "$backup_ip" "${prov:-北京}" "$region")
         loaded_ct=1
         ;;
       联通|CU|ChinaUnicom|chinaunicom)
-        SPEEDTEST_TOS_CU_IP="$ip"
-        SPEEDTEST_TOS_CU_CITY="${prov:-北京}"
-        cu_candidates+="${cu_candidates:+$'\n'}$ip|${prov:-北京}|$region"
+        if [ "$loaded_cu" -eq 0 ]; then
+          cu_primary_ip="$ip"
+          cu_primary_city="${prov:-北京}"
+        fi
+        cu_candidates=$(speedtest_append_tos_candidate "$cu_candidates" "$ip" "${prov:-北京}" "$region")
+        [ -n "${backup_ip:-}" ] && cu_candidates=$(speedtest_append_tos_candidate "$cu_candidates" "$backup_ip" "${prov:-北京}" "$region")
         loaded_cu=1
         ;;
       移动|CM|ChinaMobile|chinamobile)
-        SPEEDTEST_TOS_CM_IP="$ip"
-        SPEEDTEST_TOS_CM_CITY="${prov:-北京}"
-        cm_candidates+="${cm_candidates:+$'\n'}$ip|${prov:-北京}|$region"
+        if [ "$loaded_cm" -eq 0 ]; then
+          cm_primary_ip="$ip"
+          cm_primary_city="${prov:-北京}"
+        fi
+        cm_candidates=$(speedtest_append_tos_candidate "$cm_candidates" "$ip" "${prov:-北京}" "$region")
+        [ -n "${backup_ip:-}" ] && cm_candidates=$(speedtest_append_tos_candidate "$cm_candidates" "$backup_ip" "${prov:-北京}" "$region")
         loaded_cm=1
         ;;
     esac
@@ -4688,9 +4721,21 @@ load_remote_speedtest_nodes() {
   rm -f "$tmp"
 
   if [ "$loaded_ct" -eq 1 ] || [ "$loaded_cu" -eq 1 ] || [ "$loaded_cm" -eq 1 ]; then
-    [ -n "$ct_candidates" ] && SPEEDTEST_TOS_CT_CANDIDATES="$ct_candidates"
-    [ -n "$cu_candidates" ] && SPEEDTEST_TOS_CU_CANDIDATES="$cu_candidates"
-    [ -n "$cm_candidates" ] && SPEEDTEST_TOS_CM_CANDIDATES="$cm_candidates"
+    if [ -n "$ct_candidates" ]; then
+      SPEEDTEST_TOS_CT_CANDIDATES="$ct_candidates"
+      SPEEDTEST_TOS_CT_IP="$ct_primary_ip"
+      SPEEDTEST_TOS_CT_CITY="$ct_primary_city"
+    fi
+    if [ -n "$cu_candidates" ]; then
+      SPEEDTEST_TOS_CU_CANDIDATES="$cu_candidates"
+      SPEEDTEST_TOS_CU_IP="$cu_primary_ip"
+      SPEEDTEST_TOS_CU_CITY="$cu_primary_city"
+    fi
+    if [ -n "$cm_candidates" ]; then
+      SPEEDTEST_TOS_CM_CANDIDATES="$cm_candidates"
+      SPEEDTEST_TOS_CM_IP="$cm_primary_ip"
+      SPEEDTEST_TOS_CM_CITY="$cm_primary_city"
+    fi
     SPEEDTEST_TOS_REMOTE_LOADED=1
     return 0
   fi
@@ -6224,8 +6269,41 @@ speedtest_applecdn_curl_upload() {
   printf '%s\n' "$meta" > "$output_file" 2>/dev/null || true
 }
 
+speedtest_resolve_applecdn_ips() {
+  local ip_flag="$1" ip out=""
+  if [ "$ip_flag" = "-6" ]; then
+    if command -v getent >/dev/null 2>&1; then
+      while read -r ip _; do
+        if is_valid_ipv6 "$ip"; then
+          out+="${out:+$'\n'}$ip"
+        fi
+      done < <(getent ahostsv6 "$SPEEDTEST_APPLECDN_HOST" 2>/dev/null | awk '{print $1, $2}' | awk '!seen[$1]++')
+    fi
+    if [ -z "$out" ] && command -v dig >/dev/null 2>&1; then
+      while read -r ip; do
+        if is_valid_ipv6 "$ip"; then
+          out+="${out:+$'\n'}$ip"
+        fi
+      done < <(dig +time=3 +tries=1 +short AAAA "$SPEEDTEST_APPLECDN_HOST" 2>/dev/null | awk '!seen[$1]++')
+    fi
+    if [ -z "$out" ] && command -v host >/dev/null 2>&1; then
+      while read -r ip; do
+        if is_valid_ipv6 "$ip"; then
+          out+="${out:+$'\n'}$ip"
+        fi
+      done < <(host -t AAAA "$SPEEDTEST_APPLECDN_HOST" 2>/dev/null | awk '/has IPv6 address/ {print $NF}' | awk '!seen[$1]++')
+    fi
+    [ -n "$out" ] || out=$(resolve_first_public_ipv6 "$SPEEDTEST_APPLECDN_HOST" 2>/dev/null || true)
+  else
+    out=$(resolve_public_ipv4s "$SPEEDTEST_APPLECDN_HOST" 2>/dev/null || true)
+  fi
+  printf '%s' "$out"
+}
+
 speedtest_collect_applecdn() {
   local workdir result_file family_name ip_flag download download_retrans download_connect download_tls upload upload_retrans upload_connect upload_tls
+  local candidate_ips candidate_ip attempt max_attempts candidate_valid_count partial_valid_count
+  local best_value partial_value fail_value
   local apple_values=()
   local apple_families=()
   speedtest_applecdn_tests_enabled || return 0
@@ -6234,6 +6312,8 @@ speedtest_collect_applecdn() {
     apple_families+=("Apple IPv6:-6")
   fi
   [ "${#apple_families[@]}" -gt 0 ] || return 0
+  max_attempts="${SPEEDTEST_TOS_MAX_CANDIDATES:-4}"
+  [[ "$max_attempts" =~ ^[0-9]+$ ]] && [ "$max_attempts" -gt 0 ] || max_attempts=4
   for family_name in "${apple_families[@]}"; do
     ip_flag="${family_name##*:}"
     family_name="${family_name%%:*}"
@@ -6241,20 +6321,60 @@ speedtest_collect_applecdn() {
       apple_values+=("-|-|-|$SPEEDTEST_APPLECDN_HOST|$family_name|-|-|-|-")
       continue
     fi
-    workdir=$(mktemp -d "$RESULT_DIR/speedtest-applecdn.XXXXXX")
-    result_file="$workdir/result"
-    IFS='|' read -r download download_retrans download_connect download_tls <<<"$(speedtest_applecdn_curl_download "$result_file.download" "$ip_flag")"
-    IFS='|' read -r upload upload_retrans upload_connect upload_tls <<<"$(speedtest_applecdn_curl_upload "$result_file.upload" "$ip_flag")"
+    candidate_ips=$(speedtest_resolve_applecdn_ips "$ip_flag")
+    best_value=""
+    partial_value=""
+    fail_value=""
+    partial_valid_count=0
+    attempt=0
+    while IFS= read -r candidate_ip; do
+      [ "$attempt" -lt "$max_attempts" ] || break
+      attempt=$((attempt + 1))
+      workdir=$(mktemp -d "$RESULT_DIR/speedtest-applecdn.XXXXXX")
+      result_file="$workdir/result"
+      IFS='|' read -r download download_retrans download_connect download_tls <<<"$(speedtest_applecdn_curl_download "$result_file.download" "$ip_flag" "$candidate_ip" 1)"
+      if [ "$download" = "failed" ] && [ "$download_connect" = "-" ]; then
+        upload="failed"
+        upload_retrans="-"
+        upload_connect="-"
+        upload_tls="-"
+      else
+        IFS='|' read -r upload upload_retrans upload_connect upload_tls <<<"$(speedtest_applecdn_curl_upload "$result_file.upload" "$ip_flag" "$candidate_ip" 1)"
+      fi
 
-    [ "$download" = "failed" ] && speedtest_record_failure_debug "AppleCDN" "$family_name" "download" "$SPEEDTEST_APPLECDN_HOST" "$family_name" "$result_file.download"
-    [ "$upload" = "failed" ] && speedtest_record_failure_debug "AppleCDN" "$family_name" "upload" "$SPEEDTEST_APPLECDN_HOST" "$family_name" "$result_file.upload"
+      [ "$download" = "failed" ] && speedtest_record_failure_debug "AppleCDN" "$family_name" "download" "${candidate_ip:-$SPEEDTEST_APPLECDN_HOST}" "$family_name" "$result_file.download"
+      [ "$upload" = "failed" ] && speedtest_record_failure_debug "AppleCDN" "$family_name" "upload" "${candidate_ip:-$SPEEDTEST_APPLECDN_HOST}" "$family_name" "$result_file.upload"
 
-    if speedtest_result_valid "$upload" || speedtest_result_valid "$download"; then
-      apple_values+=("$(speedtest_format_mbps "$upload")|$download_retrans|$(speedtest_format_mbps "$download")|$SPEEDTEST_APPLECDN_HOST|$family_name|$upload_connect|$upload_tls|$download_connect|$download_tls")
+      candidate_valid_count=0
+      speedtest_result_valid "$upload" && candidate_valid_count=$((candidate_valid_count + 1))
+      speedtest_result_valid "$download" && candidate_valid_count=$((candidate_valid_count + 1))
+      if [ "$candidate_valid_count" -gt 0 ]; then
+        local formatted_value
+        formatted_value="$(speedtest_format_mbps "$upload")|$upload_retrans|$(speedtest_format_mbps "$download")|$SPEEDTEST_APPLECDN_HOST|$family_name|$upload_connect|$upload_tls|$download_connect|$download_tls"
+        if [ "$candidate_valid_count" -eq 2 ]; then
+          best_value="$formatted_value"
+          [ "${DEBUG_MODE:-0}" -eq 1 ] || rm -rf "$workdir"
+          break
+        elif [ "$candidate_valid_count" -gt "$partial_valid_count" ]; then
+          partial_value="$formatted_value"
+          partial_valid_count="$candidate_valid_count"
+        fi
+      elif [ -z "$fail_value" ]; then
+        fail_value="failed|failed|failed|$SPEEDTEST_APPLECDN_HOST|$family_name|$upload_connect|$upload_tls|$download_connect|$download_tls"
+      fi
+      [ "${DEBUG_MODE:-0}" -eq 1 ] || rm -rf "$workdir"
+      [ -n "$candidate_ip" ] || break
+    done < <(printf '%s\n' "$candidate_ips")
+
+    if [ -n "$best_value" ]; then
+      apple_values+=("$best_value")
+    elif [ -n "$partial_value" ]; then
+      apple_values+=("$partial_value")
+    elif [ -n "$fail_value" ]; then
+      apple_values+=("$fail_value")
     else
-      apple_values+=("failed|failed|failed|$SPEEDTEST_APPLECDN_HOST|$family_name|$upload_connect|$upload_tls|$download_connect|$download_tls")
+      apple_values+=("failed|failed|failed|$SPEEDTEST_APPLECDN_HOST|$family_name|-|-|-|-")
     fi
-    [ "${DEBUG_MODE:-0}" -eq 1 ] || rm -rf "$workdir"
   done
   SPEEDTEST_ROWS+=("AppleCDN;${apple_values[0]};${apple_values[1]:-};")
 }
@@ -6280,7 +6400,14 @@ speedtest_collect_applecdn6() {
       workdir=$(mktemp -d "$RESULT_DIR/speedtest-applecdn6.XXXXXX")
       result_file="$workdir/result"
       IFS='|' read -r download download_retrans download_connect download_tls <<<"$(speedtest_applecdn_curl_download "$result_file.download" "-6" "$candidate" 1)"
-      IFS='|' read -r upload upload_retrans upload_connect upload_tls <<<"$(speedtest_applecdn_curl_upload "$result_file.upload" "-6" "$candidate" 1)"
+      if [ "$download" = "failed" ] && [ "$download_connect" = "-" ]; then
+        upload="failed"
+        upload_retrans="-"
+        upload_connect="-"
+        upload_tls="-"
+      else
+        IFS='|' read -r upload upload_retrans upload_connect upload_tls <<<"$(speedtest_applecdn_curl_upload "$result_file.upload" "-6" "$candidate" 1)"
+      fi
 
       [ "$download" = "failed" ] && speedtest_record_failure_debug "IPv6" "$label" "download" "$candidate" "$label" "$result_file.download"
       [ "$upload" = "failed" ] && speedtest_record_failure_debug "IPv6" "$label" "upload" "$candidate" "$label" "$result_file.upload"
@@ -6643,31 +6770,114 @@ collect_speedtest_results() {
     carrier_values=()
 
     for carrier in "${carriers[@]}"; do
-      workdir=$(mktemp -d "$RESULT_DIR/speedtest.XXXXXX")
-      result_file="$workdir/result"
-      candidate=$(speedtest_pick_candidate "$carrier" "$group_region")
-      server_id=${candidate%%|*}
-      city=${candidate#*|}
-      city=${city%%|*}
-      candidate_region=${candidate##*|}
-      [ -n "$candidate_region" ] && [ "$candidate_region" != "$candidate" ] || candidate_region="$group_region"
-      [ -n "$city" ] || city=$(speedtest_region_title "$group_region")
-      SPEEDTEST_TOS_REGION="$candidate_region"
-      speedtest_set_selected "$carrier" "$server_id" "$city"
+      local candidates_list max_attempts attempt candidate_valid_count partial_valid_count
+      local best_value="" partial_value="" fail_value=""
+      local best_server_id="" best_city="" best_region=""
+      local partial_server_id="" partial_city="" partial_region=""
+      local fail_server_id="" fail_city="" fail_region=""
+      local saved_rank_eligible="$SPEEDTEST_RANK_ELIGIBLE"
+      local saved_rank_reason="$SPEEDTEST_RANK_DISABLED_REASON"
+      local best_rank_eligible="$SPEEDTEST_RANK_ELIGIBLE"
+      local best_rank_reason="$SPEEDTEST_RANK_DISABLED_REASON"
+      local partial_rank_eligible="$SPEEDTEST_RANK_ELIGIBLE"
+      local partial_rank_reason="$SPEEDTEST_RANK_DISABLED_REASON"
+      local fail_rank_eligible="$SPEEDTEST_RANK_ELIGIBLE"
+      local fail_rank_reason="$SPEEDTEST_RANK_DISABLED_REASON"
 
-      IFS='|' read -r download download_retrans download_connect download_tls <<<"$(speedtest_run_probe download "$result_file.download" "$server_id")"
-      IFS='|' read -r upload upload_retrans upload_connect upload_tls <<<"$(speedtest_run_probe upload "$result_file.upload" "$server_id")"
+      max_attempts="${SPEEDTEST_TOS_MAX_CANDIDATES:-4}"
+      [[ "$max_attempts" =~ ^[0-9]+$ ]] && [ "$max_attempts" -gt 0 ] || max_attempts=4
+      candidates_list=$(speedtest_list_candidates "$carrier" "$group_region")
+      partial_valid_count=0
+      attempt=0
 
-      [ "$download" = "failed" ] && speedtest_record_failure_debug "$label" "$carrier" "download" "$server_id" "$city" "$result_file.download"
-      [ "$upload" = "failed" ] && speedtest_record_failure_debug "$label" "$carrier" "upload" "$server_id" "$city" "$result_file.upload"
+      while IFS= read -r candidate; do
+        [ -n "$candidate" ] || continue
+        [ "$attempt" -lt "$max_attempts" ] || break
+        attempt=$((attempt + 1))
 
-      if speedtest_result_valid "$upload" || speedtest_result_valid "$download"; then
-        carrier_values+=("$(speedtest_format_mbps "$upload")|$upload_retrans|$(speedtest_format_mbps "$download")|$server_id|$city|$upload_connect|$upload_tls|$download_connect|$download_tls")
+        workdir=$(mktemp -d "$RESULT_DIR/speedtest.XXXXXX")
+        result_file="$workdir/result"
+        server_id=${candidate%%|*}
+        city=${candidate#*|}
+        city=${city%%|*}
+        candidate_region=${candidate##*|}
+        [ -n "$candidate_region" ] && [ "$candidate_region" != "$candidate" ] || candidate_region="$group_region"
+        [ -n "$city" ] || city=$(speedtest_region_title "$group_region")
+        SPEEDTEST_TOS_REGION="$candidate_region"
+        SPEEDTEST_RANK_ELIGIBLE="$saved_rank_eligible"
+        SPEEDTEST_RANK_DISABLED_REASON="$saved_rank_reason"
+
+        IFS='|' read -r download download_retrans download_connect download_tls <<<"$(speedtest_run_probe download "$result_file.download" "$server_id")"
+        if [ "$download" = "failed" ] && [ "$download_connect" = "failed" ]; then
+          upload="failed"
+          upload_retrans="failed"
+          upload_connect="failed"
+          upload_tls="failed"
+        else
+          IFS='|' read -r upload upload_retrans upload_connect upload_tls <<<"$(speedtest_run_probe upload "$result_file.upload" "$server_id")"
+        fi
+
+        [ "$download" = "failed" ] && speedtest_record_failure_debug "$label" "$carrier" "download" "$server_id" "$city" "$result_file.download"
+        [ "$upload" = "failed" ] && speedtest_record_failure_debug "$label" "$carrier" "upload" "$server_id" "$city" "$result_file.upload"
+
+        candidate_valid_count=0
+        speedtest_result_valid "$upload" && candidate_valid_count=$((candidate_valid_count + 1))
+        speedtest_result_valid "$download" && candidate_valid_count=$((candidate_valid_count + 1))
+
+        if [ "$candidate_valid_count" -eq 2 ]; then
+          best_value="$(speedtest_format_mbps "$upload")|$upload_retrans|$(speedtest_format_mbps "$download")|$server_id|$city|$upload_connect|$upload_tls|$download_connect|$download_tls"
+          best_server_id="$server_id"
+          best_city="$city"
+          best_region="$candidate_region"
+          best_rank_eligible="$SPEEDTEST_RANK_ELIGIBLE"
+          best_rank_reason="$SPEEDTEST_RANK_DISABLED_REASON"
+          # debug 模式下保留固定 IP 的 curl 输出文件，方便排查测速异常
+          [ "${DEBUG_MODE:-0}" -eq 1 ] || rm -rf "$workdir"
+          break
+        elif [ "$candidate_valid_count" -gt "$partial_valid_count" ]; then
+          partial_value="$(speedtest_format_mbps "$upload")|$upload_retrans|$(speedtest_format_mbps "$download")|$server_id|$city|$upload_connect|$upload_tls|$download_connect|$download_tls"
+          partial_valid_count="$candidate_valid_count"
+          partial_server_id="$server_id"
+          partial_city="$city"
+          partial_region="$candidate_region"
+          partial_rank_eligible="$SPEEDTEST_RANK_ELIGIBLE"
+          partial_rank_reason="$SPEEDTEST_RANK_DISABLED_REASON"
+        elif [ -z "$fail_value" ]; then
+          fail_value="failed|failed|failed|$server_id|$city|$upload_connect|$upload_tls|$download_connect|$download_tls"
+          fail_server_id="$server_id"
+          fail_city="$city"
+          fail_region="$candidate_region"
+          fail_rank_eligible="$SPEEDTEST_RANK_ELIGIBLE"
+          fail_rank_reason="$SPEEDTEST_RANK_DISABLED_REASON"
+        fi
+        [ "$DEBUG_MODE" -eq 1 ] && echo -e "${DIM}[debug] $label $carrier 节点 $server_id 未双向成功，尝试备用节点${NC}" >&2
+        [ "${DEBUG_MODE:-0}" -eq 1 ] || rm -rf "$workdir"
+      done < <(printf '%s\n' "$candidates_list")
+
+      if [ -n "$best_value" ]; then
+        SPEEDTEST_TOS_REGION="$best_region"
+        SPEEDTEST_RANK_ELIGIBLE="$best_rank_eligible"
+        SPEEDTEST_RANK_DISABLED_REASON="$best_rank_reason"
+        speedtest_set_selected "$carrier" "$best_server_id" "$best_city"
+        carrier_values+=("$best_value")
+      elif [ -n "$partial_value" ]; then
+        SPEEDTEST_TOS_REGION="$partial_region"
+        SPEEDTEST_RANK_ELIGIBLE="$partial_rank_eligible"
+        SPEEDTEST_RANK_DISABLED_REASON="$partial_rank_reason"
+        speedtest_set_selected "$carrier" "$partial_server_id" "$partial_city"
+        carrier_values+=("$partial_value")
+      elif [ -n "$fail_value" ]; then
+        SPEEDTEST_TOS_REGION="$fail_region"
+        SPEEDTEST_RANK_ELIGIBLE="$fail_rank_eligible"
+        SPEEDTEST_RANK_DISABLED_REASON="$fail_rank_reason"
+        speedtest_set_selected "$carrier" "$fail_server_id" "$fail_city"
+        carrier_values+=("$fail_value")
       else
-        carrier_values+=("failed|failed|failed|$server_id|$city|$upload_connect|$upload_tls|$download_connect|$download_tls")
+        SPEEDTEST_TOS_REGION="$group_region"
+        speedtest_set_selected "$carrier" "" "$(speedtest_region_title "$group_region")"
+        carrier_values+=("failed|failed|failed||$(speedtest_region_title "$group_region")|-|-|-|-")
       fi
-      # debug 模式下保留固定 IP 的 curl 输出文件，方便排查测速异常
-      [ "${DEBUG_MODE:-0}" -eq 1 ] || rm -rf "$workdir"
+
       done=$((done + 1))
       speedtest_show_progress "$done" "$total"
     done
